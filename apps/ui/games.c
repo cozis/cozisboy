@@ -19,6 +19,7 @@
 #include "library.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -548,6 +549,47 @@ static void inst_sav_path(int i, char *out, size_t sz)
 		snprintf(out, sz, "%s", lib[run[i].game].sav_out);
 }
 
+// Open game i's battery save, as it is now, becomes its backup (SAVES can
+// restore it): before a snapshot puts its own save back. 0 on success.
+static int backup_sav(int i)
+{
+	char sav[1024], bak[1024], tmp[1040];
+	inst_sav_path(i, sav, sizeof sav);
+	const coz_game *cg = lib[run[i].game].cg;
+	if (!cg || coz_save_slot_backup_path(cg, run[i].copy + 1, bak, sizeof bak))
+		snprintf(bak, sizeof bak, "%s.bak", sav);
+	snprintf(tmp, sizeof tmp, "%s.tmp", bak);
+	FILE *in = fopen(sav, "rb");
+	if (!in)
+		return errno == ENOENT ? 0 : -1; // nothing saved yet: nothing to keep
+	FILE *out = fopen(tmp, "wb");
+	int err = !out;
+	char buf[16384];
+	size_t n;
+	while (!err && (n = fread(buf, 1, sizeof buf, in)) > 0)
+		err = fwrite(buf, 1, n, out) != n;
+	err |= ferror(in);
+	fclose(in);
+	if (out)
+		err |= fflush(out) || fsync(fileno(out)) || fclose(out);
+	if (err || rename(tmp, bak)) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+// Load a snapshot into open game i: its state, and the battery save it was
+// taken with (the current one becomes the backup first). 0 on success.
+static int load_snapshot(int i, slot_t *sl)
+{
+	if (emu_snapshot_changes_save(run[i].eg, sl->blob, sl->n) && backup_sav(i)) {
+		toast("COULD NOT BACK UP THE SAVE: NOT LOADED");
+		return -1;
+	}
+	return emu_load_snapshot(run[i].eg, sl->blob, sl->n);
+}
+
 /* Paused games are snapshotted and unloaded; linked games stay loaded (they
  * need each other) and run together while one of them is on screen. */
 static void park(int i)
@@ -797,7 +839,7 @@ static void open_game_copy(int game, int copy, int slot, int x, int y)
 			return;
 		}
 		if (sl && sl->valid && slot_data(game, sl) == 0)
-			emu_load_state(run[i].eg, sl->blob, sl->n);
+			load_snapshot(i, sl);
 	} else {
 		if (sl && sl->valid)
 			run[i].st = sl->st;
@@ -1960,13 +2002,13 @@ static void quick_action(int a)
 	switch (a) {
 	case QA_SAVE:
 		if (is_emu(in->game)) {
-			size_t n = emu_state_size(in->eg);
+			size_t n = emu_snapshot_size(in->eg);
 			if (sl->n != n) {
 				free(sl->blob);
 				sl->blob = malloc(n);
 				sl->n = sl->blob ? n : 0;
 			}
-			if (!sl->blob || emu_save_state(in->eg, sl->blob, sl->n)) {
+			if (!sl->blob || emu_save_snapshot(in->eg, sl->blob, sl->n)) {
 				toast("SNAPSHOT FAILED");
 				break;
 			}
@@ -1997,7 +2039,7 @@ static void quick_action(int a)
 			sfx_play(SFX_BUMP, 0);
 		} else {
 			if (is_emu(in->game)) {
-				if (slot_data(in->game, sl) || emu_load_state(in->eg, sl->blob, sl->n)) {
+				if (slot_data(in->game, sl) || load_snapshot(cur, sl)) {
 					toast("COULD NOT LOAD THIS SNAPSHOT");
 					sfx_play(SFX_BUMP, 0);
 					break;
@@ -2237,7 +2279,7 @@ static int quick_load(int quiet)
 	}
 	slot_t *sl = &SL(in->game)[k];
 	if (is_emu(in->game)) {
-		if (slot_data(in->game, sl) || emu_load_state(in->eg, sl->blob, sl->n)) {
+		if (slot_data(in->game, sl) || load_snapshot(cur, sl)) {
 			toast("COULD NOT LOAD THIS SNAPSHOT");
 			sfx_play(SFX_BUMP, 0);
 			return -1;

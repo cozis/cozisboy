@@ -277,6 +277,85 @@ int emu_load_state(emu_game *g, const void *buf, size_t size)
 	return size >= emu_state_size(g) && g->core->loadState(g->core, buf) ? 0 : -1;
 }
 
+/* ---- snapshots: the state, plus the battery save as it was ------------------- */
+// [mGBA state][battery save][u32 its size][SNAP_MAGIC]. A snapshot without the
+// tail (older ones) is just the state.
+
+#define SNAP_MAGIC "COZSAVE1"
+
+static size_t savedata_size(emu_game *g)
+{
+	struct GBA *gba = g->core->board;
+	return GBASavedataSize(&gba->memory.savedata);
+}
+
+size_t emu_snapshot_size(emu_game *g)
+{
+	size_t n = savedata_size(g);
+	return emu_state_size(g) + (n ? n + 12 : 0);
+}
+
+int emu_save_snapshot(emu_game *g, void *buf, size_t size)
+{
+	size_t st = emu_state_size(g);
+	if (emu_save_state(g, buf, size))
+		return -1;
+	void *sav = NULL;
+	size_t n = g->core->savedataClone(g->core, &sav);
+	if (n && size >= st + n + 12) {
+		uint32_t n32 = (uint32_t)n;
+		memcpy((char *)buf + st, sav, n);
+		memcpy((char *)buf + st + n, &n32, 4);
+		memcpy((char *)buf + st + n + 4, SNAP_MAGIC, 8);
+	}
+	free(sav);
+	return 0;
+}
+
+// The battery save inside a snapshot, if it has one.
+static const void *snapshot_save(emu_game *g, const void *buf, size_t size, size_t *n)
+{
+	size_t st = emu_state_size(g);
+	uint32_t n32;
+	if (size < st + 12 || memcmp((const char *)buf + size - 8, SNAP_MAGIC, 8))
+		return NULL;
+	memcpy(&n32, (const char *)buf + size - 12, 4);
+	if (st + n32 + 12 != size)
+		return NULL;
+	*n = n32;
+	return (const char *)buf + st;
+}
+
+int emu_snapshot_changes_save(emu_game *g, const void *buf, size_t size)
+{
+	size_t n;
+	const void *s = snapshot_save(g, buf, size, &n);
+	if (!s)
+		return 0;
+	void *cur = NULL;
+	size_t cn = g->core->savedataClone(g->core, &cur);
+	int differs = cn != n || memcmp(cur, s, n);
+	free(cur);
+	return differs;
+}
+
+int emu_load_snapshot(emu_game *g, const void *buf, size_t size)
+{
+	if (emu_load_state(g, buf, size))
+		return -1;
+	if (!emu_snapshot_changes_save(g, buf, size))
+		return 0;
+	size_t n;
+	const void *s = snapshot_save(g, buf, size, &n);
+	if (!g->core->savedataRestore(g->core, s, n, true))
+		return -1;
+	// on the card now, not when the game next writes
+	struct GBASavedata *sd = &((struct GBA *)g->core->board)->memory.savedata;
+	if (sd->vf && sd->data)
+		sd->vf->sync(sd->vf, sd->data, n);
+	return 0;
+}
+
 /* ---- colour ---------------------------------------------------------------------- */
 
 // GBA screen colour correction as a 15-bit -> XRGB table. The GBA's LCD showed

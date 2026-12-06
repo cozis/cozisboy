@@ -27,6 +27,14 @@ void emu_reset(emu_game *g);
 size_t emu_state_size(emu_game *g);
 int emu_save_state(emu_game *g, void *buf, size_t size); // 0 on success
 int emu_load_state(emu_game *g, const void *buf, size_t size);
+// Snapshots: the state plus the battery save as it was, so a game that keeps
+// numbered saves (Pokemon) doesn't continue from a save newer than the
+// snapshot. Loading one also restores that save (written to the card at once).
+size_t emu_snapshot_size(emu_game *g);
+int emu_save_snapshot(emu_game *g, void *buf, size_t size); // 0 on success
+int emu_load_snapshot(emu_game *g, const void *buf, size_t size);
+// Loading it would change the battery save (so back the current one up first).
+int emu_snapshot_changes_save(emu_game *g, const void *buf, size_t size);
 
 // Run `frames` frames of g (and of the games linked with it), with these UI
 // buttons (BTN_* mask) held on g. Audio is kept from g's first frame only.
