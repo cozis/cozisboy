@@ -39,6 +39,8 @@ int emu_snapshot_changes_save(emu_game *g, const void *buf, size_t size);
 // Run `frames` frames of g (and of the games linked with it), with these UI
 // buttons (BTN_* mask) held on g. Audio is kept from g's first frame only.
 void emu_run(emu_game *g, unsigned buttons, int frames);
+// Same; heard = 0: none of these frames' sound is kept (fast-forward).
+void emu_run_ex(emu_game *g, unsigned buttons, int frames, int heard);
 const uint32_t *emu_frame(emu_game *g); // EMU_W x EMU_H XRGB
 
 // Link cable: connect b to a's group (up to 4 games). Returns 0 on success.

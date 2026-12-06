@@ -639,6 +639,11 @@ static void run_group_frame(struct group *gr)
 
 void emu_run(emu_game *g, unsigned buttons, int frames)
 {
+	emu_run_ex(g, buttons, frames, 1);
+}
+
+void emu_run_ex(emu_game *g, unsigned buttons, int frames, int heard)
+{
 	g->core->setKeys(g->core, gba_keys(buttons));
 	if (g->grp) // the other linked games get no input while you play this one
 		for (int i = 0; i < g->grp->n; i++)
@@ -651,7 +656,7 @@ void emu_run(emu_game *g, unsigned buttons, int frames)
 			run_group_frame(g->grp);
 		else
 			g->core->runFrame(g->core);
-		push_audio(g, f == 0);
+		push_audio(g, heard && f == 0);
 		if (g->grp) // linked games make sound too; only g's is heard
 			for (int i = 0; i < g->grp->n; i++)
 				if (g->grp->g[i] != g)

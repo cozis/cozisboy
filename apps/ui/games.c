@@ -81,6 +81,8 @@ typedef struct {
 	uint8_t taken[64]; // collected coins (bitmap)
 } gstate_t;
 
+enum { MC_OFF, MC_WAIT, MC_REC, MC_LOOP }; // input macro: off, armed, recording, looping
+
 typedef struct {
 	int game;
 	int copy;              // 0: the game itself, n: linked copy shown as "#n+1"
@@ -1834,7 +1836,7 @@ static void draw_game_view(canvas *c, inst_t *in)
 	text(c, sx, 40, inst_title(cur), 2, 0xbbbbbb);
 	fill(c, sx + 480 - 30, 44, 8, 8, PAL[3]);
 	static const char word[] = "COZISBOY";
-	for (int i = 0; word[i]; i++) {
+	for (int i = 0; word[i] && in->mc_mode != MC_LOOP; i++) { // (a looping macro shows its buttons there)
 		char s1[2] = {word[i], 0};
 		text(c, W / 2 - 48 + i * 12, 420, s1, 2, PAL[i]);
 	}
@@ -1877,21 +1879,13 @@ static void game_update(unsigned p, unsigned held, float dt)
 	inst_t *in = &run[cur];
 	// paced by real time (and the sound buffer), not by screen refreshes
 	int steps = emu_frames_due(dt) * (G.ff ? 3 : 1);
-	unsigned in_k[8];	// each frame's buttons (recorded, or played from the macro)
-	if (steps > 8)
-		steps = 8;
-	for (int k = 0; k < steps; k++)
-		in_k[k] = mc_frame(held);
+	// Each frame's buttons are decided just before that frame runs: the macro
+	// records / plays exactly what the game got (after swap and turbo), one
+	// entry per emulated frame, and a loop's snapshot loads between frames.
+	unsigned gb = map_buttons(held);
 	if (is_emu(in->game)) {
-		if (G.ff)	// fast-forward: only the first frame's sound (per run of same buttons)
-			for (int k = 0, e; k < steps; k = e) {
-				for (e = k + 1; e < steps && in_k[e] == in_k[k]; e++)
-					;
-				emu_run(in->eg, map_buttons(in_k[k]), e - k);
-			}
-		else	// every frame's sound
-			for (int k = 0; k < steps; k++)
-				emu_run(in->eg, map_buttons(in_k[k]), 1);
+		for (int k = 0; k < steps; k++)	// fast-forward: only the first frame's sound
+			emu_run_ex(in->eg, mc_frame(gb), 1, !G.ff || k == 0);
 		memcpy(in->frame, emu_frame(in->eg), sizeof in->frame);
 		if (in->boot > 0) {
 			// A starting game blanks its screen (white on a GBA), or shows flat
@@ -1922,9 +1916,11 @@ static void game_update(unsigned p, unsigned held, float dt)
 				memcpy(run[k].frame, emu_frame(run[k].eg), sizeof run[k].frame);
 		return;
 	}
-	for (int k = 0; k < steps; k++)
-		game_step(&in->st, in_k[k], k ? 0 : in_k[k] & ~G.mc_prev, dt);
-	G.mc_prev = steps ? in_k[steps - 1] : G.mc_prev;
+	for (int k = 0; k < steps; k++) {
+		unsigned b = mc_frame(gb);
+		game_step(&in->st, b, b & ~G.mc_prev, dt);
+		G.mc_prev = b;
+	}
 	game_render(&in->st, in->game, in->frame, 1);
 }
 
@@ -2475,7 +2471,11 @@ static void ql_draw(canvas *c)
 
 static void ingame_hints(canvas *c, const char *const *b, const char *const *l, int n);
 
-enum { MC_OFF, MC_WAIT, MC_REC, MC_LOOP };
+// what the loop is pressing, for the on-screen buttons
+static struct {
+	unsigned held;	// this frame's buttons
+	float lit[16];	// when each button was last pressed (short taps stay visible)
+} MCP;
 #define MC_MAX (60 * 60 * 10) // frames: 10 minutes
 
 static struct {
@@ -2585,6 +2585,10 @@ static unsigned mc_frame(unsigned held)
 		}
 		unsigned v = in->mc[in->mc_pos];
 		in->mc_pos = (in->mc_pos + 1) % in->mc_n;
+		for (int b = 0; b < 16; b++) // for the on-screen buttons
+			if (v & (1u << b))
+				MCP.lit[b] = ui_time();
+		MCP.held = v;
 		return v;
 	}
 	}
@@ -2635,6 +2639,75 @@ static void mc_draw_tag(canvas *c, int x)
 			chip(c, x, 6, 2, t, GREY);
 		}
 	}
+}
+
+// How lit button b is: 1 while held, then fading out over 0.15 s.
+static float mcp_glow(unsigned bit)
+{
+	int b = __builtin_ctz(bit);
+	if (MCP.held & bit)
+		return 1;
+	float t = (ui_time() - MCP.lit[b]) / 0.15f;
+	return t < 1 && MCP.lit[b] > 0 ? 1 - t : 0;
+}
+
+static void mcp_button(canvas *c, int x, int y, int w, int h, int r, unsigned bit, const char *label)
+{
+	float g = mcp_glow(bit);
+	uint32_t on = PAL[3];
+	rrect(c, x, y, w, h, r, mix(0x2c2c2c, on, g));
+	if (label)
+		text(c, x + (w - text_width(label, 1)) / 2 + 1, y + (h - 7) / 2 + 1, label, 1, mix(0x8a8a8a, BLACK, g));
+}
+
+static void mcp_round(canvas *c, int cx, int cy, int rad, unsigned bit, const char *label)
+{
+	float g = mcp_glow(bit);
+	uint32_t col = mix(0x2c2c2c, PAL[3], g);
+	for (int dy = -rad; dy < rad; dy++) { // a pixel disc
+		float yy = dy + 0.5f;
+		int hw = (int)lrintf(sqrtf((float)(rad * rad) - yy * yy));
+		fill(c, cx - hw, cy + dy, 2 * hw, 1, col);
+	}
+	text(c, cx - text_width(label, 1) / 2 + 1, cy - 3, label, 1, mix(0x8a8a8a, BLACK, g));
+}
+
+// While a macro loops: a small controller showing what it presses, and how far
+// into the loop it is. Under the game (in the border), or in a corner when the
+// game fills the screen.
+static void mc_draw_pad(canvas *c)
+{
+	if (cur < 0 || G.cc || run[cur].mc_mode != MC_LOOP || !run[cur].mc_n)
+		return;
+	inst_t *in = &run[cur];
+	const int pw = 196, ph = 56;
+	int x, y;
+	if (G.screen_mode == 0) {
+		x = (W - pw) / 2, y = 410;
+	} else {
+		x = W - pw - 14, y = H - ph - 12;
+		rrect(c, x - 8, y - 6, pw + 16, ph + 12, 3, 0x0c0c0c);
+	}
+	// L and R on top
+	mcp_button(c, x, y, 40, 12, 5, BTN_L, "L");
+	mcp_button(c, x + pw - 40, y, 40, 12, 5, BTN_R, "R");
+	// d-pad
+	int cx = x + 30, cy = y + 34, s = 11;
+	rrect(c, cx - s / 2, cy - s / 2, s, s, 0, 0x2c2c2c);
+	mcp_button(c, cx - s / 2, cy - s / 2 - s, s, s, 2, BTN_UP, NULL);
+	mcp_button(c, cx - s / 2, cy + s / 2, s, s, 2, BTN_DOWN, NULL);
+	mcp_button(c, cx - s / 2 - s, cy - s / 2, s, s, 2, BTN_LEFT, NULL);
+	mcp_button(c, cx + s / 2, cy - s / 2, s, s, 2, BTN_RIGHT, NULL);
+	// select / start
+	mcp_button(c, x + pw / 2 - 40, cy - 4, 36, 10, 4, BTN_SELECT, "SEL");
+	mcp_button(c, x + pw / 2 + 4, cy - 4, 36, 10, 4, BTN_START, "STA");
+	// B and A
+	mcp_round(c, x + pw - 48, cy + 5, 10, BTN_B, "B");
+	mcp_round(c, x + pw - 20, cy - 5, 10, BTN_A, "A");
+	// how far into the loop
+	int bw = pw * in->mc_pos / in->mc_n;
+	fill(c, x, y + ph - 2, pw, 2, 0x2c2c2c);
+	fill(c, x, y + ph - 2, bw, 2, PAL[3]);
 }
 
 enum { MC_R_BUTTON, MC_R_SNAP, MC_R_RECORD, MC_R_PLAY, MC_R_DELETE, MC_NROWS };
@@ -4010,6 +4083,7 @@ void games_draw(canvas *c, int screen)
 			darken(c, 0, 0, W, H, 1 - clampf(run[cur].fade, 0, 1));
 		int x = ql_draw_tag(c);
 		mc_draw_tag(c, x);
+		mc_draw_pad(c);
 		if (is_linked(cur) && !G.cc) // in the black border, never over the game
 		{
 			// LINKED, plus which copy this is (#1 = the original) in yellow
